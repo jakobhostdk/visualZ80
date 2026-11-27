@@ -2410,12 +2410,14 @@ setInterval(() => {
 
 function speedHzFromSlider(){
   const v = +speed.value / 100;              // 0..1
+  if (v >= 0.995) return 'MAX';              // last 0.5% of the slider = rAF/time-slice full speed
   const hz = Math.round(Math.pow(10, 0.5 + 4.5*v)); // ~3 Hz .. ~100 kHz
   return hz;
 }
 function updateSpeedLabel(){
   const hz = speedHzFromSlider();
-  speedV.textContent = (hz < 1000 ? hz + ' Hz' : (hz/1000).toFixed(1) + ' kHz');
+  if (hz === 'MAX') speedV.textContent = 'MAX';
+  else              speedV.textContent = (hz < 1000 ? hz + ' Hz' : (hz/1000).toFixed(1) + ' kHz');
 }
 speed.addEventListener('input', () => {
   updateSpeedLabel();
@@ -2482,7 +2484,9 @@ function startRun(){
   if(CPU.halted) return;
   running = true; setStatus('running');
   btnRun.textContent = 'Pause';
-  const hz = speedHzFromSlider();
+  const speedMode = speedHzFromSlider();
+  if (speedMode === 'MAX'){ startRunMax(); return; }
+  const hz = speedMode;
   const interval = Math.max(5, Math.floor(1000 / hz));
   runTimer = setInterval(() => {
     // If we're halted and waiting for a ROM interrupt, just idle this tick.
@@ -2520,9 +2524,57 @@ function startRun(){
     highlightActiveLine();
   }, interval);
 }
+
+/* MAX mode: run via requestAnimationFrame, step for up to ~12 ms per
+   frame, then yield to let the browser paint. Easily hits multiple
+   million instructions per second on a modern laptop. */
+let runRaf = null;
+function startRunMax(){
+  const BUDGET_MS = 12;
+  const frame = () => {
+    if (!running) { runRaf = null; return; }
+    if (CPU.halted){
+      if (loadedRom && !CPU.faultMsg){
+        footSys.textContent = 'waiting for /INT …';
+        runRaf = requestAnimationFrame(frame);
+        return;
+      }
+      stopRun(); setStatus('halted');
+      footSys.textContent = CPU.faultMsg
+        ? 'FAULT · ' + CPU.faultMsg
+        : 'HALT at $' + ((CPU.PC-1)&0xffff).toString(16).toUpperCase().padStart(4,'0');
+      return;
+    }
+    const batchWrites = [];
+    const t0 = performance.now();
+    let count = 0;
+    let lastTrace = null;
+    while (!CPU.halted && (performance.now() - t0) < BUDGET_MS){
+      const t = step();
+      lastTrace = t;
+      if (t && t.writes.length) for (const a of t.writes) batchWrites.push(a);
+      count++;
+      if (count >= 200000) break;   // safety bound per frame
+    }
+    if (lastTrace) animateTrace(lastTrace);
+    BUS.send('cpu.step', { pc: CPU.PC, cycles: CPU.cycles });
+    const seen = new Set();
+    for (let i = batchWrites.length - 1; i >= 0 && seen.size < 4096; i--){
+      const a = batchWrites[i] & 0xFFFF;
+      if (seen.has(a)) continue; seen.add(a);
+      BUS.send('mem.write', { addr: a, byte: CPU.mem[a] & 0xFF });
+    }
+    updateAll(null);
+    highlightActiveLine();
+    runRaf = requestAnimationFrame(frame);
+  };
+  runRaf = requestAnimationFrame(frame);
+}
+
 function stopRun(){
   running = false; btnRun.textContent = 'Run';
   if(runTimer){ clearInterval(runTimer); runTimer = null; }
+  if(runRaf){ cancelAnimationFrame(runRaf); runRaf = null; }
   if(!CPU.halted) setStatus('idle');
 }
 function doReset(){
