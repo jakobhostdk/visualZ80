@@ -2596,9 +2596,12 @@ function startRun(){
   }, interval);
 }
 
-/* MAX mode: run via requestAnimationFrame, step for up to ~12 ms per
-   frame, then yield to let the browser paint. Easily hits multiple
-   million instructions per second on a modern laptop. */
+/* MAX mode: step for up to ~12 ms per batch via setTimeout(0).
+   Deliberately NOT using requestAnimationFrame — rAF is throttled to
+   1 Hz when the iframe is off-screen (e.g. not the visible pane in a
+   stacked deck), which stalls the ROM. setTimeout keeps running at
+   ~4 ms minimum regardless of visibility. Easily hits multiple million
+   instructions per second on a modern laptop. */
 let runRaf = null;
 function startRunMax(){
   const BUDGET_MS = 12;
@@ -2607,7 +2610,7 @@ function startRunMax(){
     if (CPU.halted){
       if (loadedRom && !CPU.faultMsg){
         footSys.textContent = 'waiting for /INT …';
-        runRaf = requestAnimationFrame(frame);
+        runRaf = setTimeout(frame, 5);
         return;
       }
       stopRun(); setStatus('halted');
@@ -2625,7 +2628,7 @@ function startRunMax(){
       lastTrace = t;
       if (t && t.writes.length) for (const a of t.writes) batchWrites.push(a);
       count++;
-      if (count >= 200000) break;   // safety bound per frame
+      if (count >= 200000) break;   // safety bound per batch
     }
     if (lastTrace) animateTrace(lastTrace);
     BUS.send('cpu.step', { pc: CPU.PC, cycles: CPU.cycles });
@@ -2637,15 +2640,15 @@ function startRunMax(){
     }
     updateAll(null);
     highlightActiveLine();
-    runRaf = requestAnimationFrame(frame);
+    runRaf = setTimeout(frame, 0);
   };
-  runRaf = requestAnimationFrame(frame);
+  runRaf = setTimeout(frame, 0);
 }
 
 function stopRun(){
   running = false; btnRun.textContent = 'Run';
   if(runTimer){ clearInterval(runTimer); runTimer = null; }
-  if(runRaf){ cancelAnimationFrame(runRaf); runRaf = null; }
+  if(runRaf){ clearTimeout(runRaf); runRaf = null; }
   if(!CPU.halted) setStatus('idle');
 }
 function doReset(){
