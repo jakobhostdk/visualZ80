@@ -521,6 +521,7 @@
         <button data-sample="mul">MUL BY ADD</button>
         <button data-sample="count">COUNTDOWN</button>
         <button data-sample="border">BORDER ∞</button>
+        <button data-sample="kbd">KEYS→BORDER</button>
       </div>
 
       <div class="code-wrap">
@@ -684,6 +685,11 @@ let externalPressed = new Set();
 BUS.on('kbd.state', d => { externalPressed = new Set(d.pressed || []); });
 BUS.on('kbd.press',  d => { if (d && d.key) externalPressed.add(d.key); });
 BUS.on('kbd.release',d => { if (d && d.key) externalPressed.delete(d.key); });
+/* Latest EAR level from the cassette iframe (0 or 1). Used as bit 6 of
+   the port $FE return byte — a real Z80 loader program reading this
+   port over time can decode the tape signal. */
+let externalEar = 1;
+BUS.on('tape.ear', d => { externalEar = d && d.level ? 1 : 0; });
 /* Compute the IN $FE return byte given the address-high selector A8..A15.
    Any row whose matching address-line is LOW is scanned. */
 function readPortFE(addrHigh){
@@ -695,7 +701,8 @@ function readPortFE(addrHigh){
       }
     }
   }
-  return (byte & 0x1F) | 0xA0;   // bits 5=1, 6=EAR (idle=1), 7=1
+  // bits 5=1, 6=EAR, 7=1. EAR comes from the sibling tape iframe.
+  return (byte & 0x1F) | 0xA0 | ((externalEar & 1) << 6);
 }
 
 /* ───────── sample programs ───────── */
@@ -757,6 +764,18 @@ DLY:
     DEC C
     JR NZ, DLY
     INC B
+    JR LOOP`,
+  kbd: `; Read the sibling keyboard pane, drive the border from it.
+; Hold Z / X / C / V (row 0) and the colour bits flip in real time.
+; Any press pulls a column bit of the IN byte LOW, so XOR with \$FF
+; lands the set bits where we want them.
+    ORG $0000
+LOOP:
+    LD A, $FE        ; A8=0 selects row CAPS,Z,X,C,V
+    IN A, ($FE)      ; port = (\$FE<<8) | \$FE
+    XOR $FF          ; invert — pressed = 1
+    AND 7            ; keep three colour bits
+    OUT (254), A     ; → ula / tv
     JR LOOP`
 };
 
@@ -1354,11 +1373,14 @@ function dec8(v){
   return r;
 }
 
+let currentTrace = null;
 function push16(v){
   CPU.SP = (CPU.SP - 1) & 0xffff;
   CPU.mem[CPU.SP] = (v >> 8) & 0xff;
+  if (currentTrace) currentTrace.writes.push(CPU.SP);
   CPU.SP = (CPU.SP - 1) & 0xffff;
   CPU.mem[CPU.SP] = v & 0xff;
+  if (currentTrace) currentTrace.writes.push(CPU.SP);
 }
 function pop16(){
   const lo = CPU.mem[CPU.SP]; CPU.SP = (CPU.SP+1) & 0xffff;
@@ -1463,6 +1485,7 @@ function step(){
   CPU.lastOpByte = op;
   const changed = new Set();
   const trace = {pc0, op, changed, addrBus:pc0, dataBus:op, mnemonic:'', dataDir:'r', writes:[]};
+  currentTrace = trace;
 
   function mark(reg){ changed.add(reg); }
 
@@ -1939,6 +1962,9 @@ function doStep(){
   if(t){
     animateTrace(t);
     BUS.send('cpu.step', { pc: CPU.PC, pcBefore: t.pc0, op: t.op, mn: t.mnemonic, cycles: CPU.cycles });
+    for (const a of t.writes){
+      BUS.send('mem.write', { addr: a & 0xFFFF, byte: CPU.mem[a & 0xFFFF] & 0xFF });
+    }
   }
   updateAll(t);
   highlightActiveLine();
@@ -1962,12 +1988,22 @@ function startRun(){
     // execute multiple steps per tick when very fast
     let n = Math.max(1, Math.floor(hz / 60));
     if(hz > 60) n = Math.min(60, n);
+    const batchWrites = [];
     for(let i=0;i<n && !CPU.halted;i++){
       const t = step();
+      if (t && t.writes.length) for (const a of t.writes) batchWrites.push(a);
       if(i === n-1) animateTrace(t);
     }
-    // broadcast one cpu.step per tick (not per instruction) to keep bus noise sane
+    // broadcast one cpu.step per tick (not per instruction) to keep bus noise sane;
+    // writes are coalesced too.
     BUS.send('cpu.step', { pc: CPU.PC, cycles: CPU.cycles });
+    // de-dup + emit the most recent byte for each touched address
+    const seen = new Set();
+    for (let i = batchWrites.length - 1; i >= 0; i--){
+      const a = batchWrites[i] & 0xFFFF;
+      if (seen.has(a)) continue; seen.add(a);
+      BUS.send('mem.write', { addr: a, byte: CPU.mem[a] & 0xFF });
+    }
     updateAll(null);
     highlightActiveLine();
     if(CPU.halted){ stopRun(); setStatus('halted');
