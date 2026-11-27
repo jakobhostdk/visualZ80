@@ -542,6 +542,16 @@
         <input type="range" id="speed" min="0" max="100" value="55">
         <span class="sv" id="speedV">8 Hz</span>
       </div>
+      <div class="speed" style="border-top:0; padding-top:0">
+        <span>ROM</span>
+        <button id="btnRom" style="font:inherit; font-size:10px; letter-spacing:.3em;
+          text-transform:uppercase; background:transparent; border:1px solid var(--rule);
+          color:var(--amber); padding:4px 10px; cursor:pointer">Load .rom</button>
+        <span id="romLbl" class="sv" style="font-size:11px; letter-spacing:.2em;
+          color:var(--ink-dim); flex:1; text-align:right">none</span>
+        <input type="file" id="romFile" accept=".rom,.bin,application/octet-stream"
+          style="display:none">
+      </div>
     </section>
 
     <!-- CENTER : CHIP -->
@@ -1213,12 +1223,22 @@ function encodeInstr(mn, args, pc, sym){
 
 const CPU = {
   mem: new Uint8Array(65536),
-  // registers: A F B C D E H L
+  // main registers
   A:0, F:0, B:0, C:0, D:0, E:0, H:0, L:0,
+  // shadow registers (for EX AF,AF' and EXX)
+  Ap:0, Fp:0, Bp:0, Cp:0, Dp:0, Ep:0, Hp:0, Lp:0,
+  // index registers
+  IX:0, IY:0,
   SP: 0xFFFF, PC: 0, I:0, R:0,
+  // interrupt state
+  IFF1:0, IFF2:0, IM:0,
   halted: false,
   tStates: 0,
   cycles: 0,
+  // ROM protection — writes below romEnd are silently ignored
+  romEnd: 0,
+  // fault message when an unimplemented opcode is hit
+  faultMsg: '',
   // visualization state
   lastDataByte: 0,
   lastMnemonic: 'NOP',
@@ -1228,10 +1248,27 @@ const CPU = {
 function cpuReset(mem, pc){
   CPU.mem = mem.slice(0);
   CPU.A=0; CPU.F=0; CPU.B=0; CPU.C=0; CPU.D=0; CPU.E=0; CPU.H=0; CPU.L=0;
+  CPU.Ap=0; CPU.Fp=0; CPU.Bp=0; CPU.Cp=0; CPU.Dp=0; CPU.Ep=0; CPU.Hp=0; CPU.Lp=0;
+  CPU.IX=0; CPU.IY=0;
   CPU.SP = 0xFFFF; CPU.PC = pc|0; CPU.I = 0; CPU.R = 0;
+  CPU.IFF1 = 0; CPU.IFF2 = 0; CPU.IM = 0;
   CPU.halted = false; CPU.tStates = 0; CPU.cycles = 0;
+  CPU.faultMsg = '';
   CPU.lastDataByte = 0; CPU.lastMnemonic = 'NOP'; CPU.lastOpByte = 0x00;
 }
+
+/* ROM-aware memory writes. All direct CPU.mem[addr] = ... writes go
+   through this when we want ROM protection. Only used by the new
+   prefix handlers; legacy write sites are below the 48 KB screen area
+   on a real Spectrum when a program loads at $0000-$3FFF too, so for
+   user samples we keep write-everywhere semantics. */
+function memW(addr, v){
+  addr &= 0xFFFF;
+  if (addr < CPU.romEnd) return;  // silent discard — ROM is read-only
+  CPU.mem[addr] = v & 0xFF;
+  if (currentTrace) currentTrace.writes.push(addr);
+}
+function memR(addr){ return CPU.mem[addr & 0xFFFF]; }
 
 /* Flag helpers (bit layout: S Z _ H _ P/V N C) */
 const FS = 0x80, FZ = 0x40, FH = 0x10, FP = 0x04, FN = 0x02, FC = 0x01;
@@ -1671,6 +1708,255 @@ function step(){
     mark('DE'); mark('HL');
     CPU.tStates += 4; CPU.cycles++; return trace;
   }
+  // DI / EI
+  if(op===0xF3){ CPU.IFF1 = CPU.IFF2 = 0; CPU.tStates+=4; CPU.cycles++; return trace; }
+  if(op===0xFB){ CPU.IFF1 = CPU.IFF2 = 1; CPU.tStates+=4; CPU.cycles++; return trace; }
+  // EX AF, AF'
+  if(op===0x08){
+    let t;
+    t=CPU.A; CPU.A=CPU.Ap; CPU.Ap=t;
+    t=CPU.F; CPU.F=CPU.Fp; CPU.Fp=t;
+    mark('AF'); CPU.tStates+=4; CPU.cycles++; return trace;
+  }
+  // EXX
+  if(op===0xD9){
+    let t;
+    t=CPU.B; CPU.B=CPU.Bp; CPU.Bp=t;
+    t=CPU.C; CPU.C=CPU.Cp; CPU.Cp=t;
+    t=CPU.D; CPU.D=CPU.Dp; CPU.Dp=t;
+    t=CPU.E; CPU.E=CPU.Ep; CPU.Ep=t;
+    t=CPU.H; CPU.H=CPU.Hp; CPU.Hp=t;
+    t=CPU.L; CPU.L=CPU.Lp; CPU.Lp=t;
+    mark('BC'); mark('DE'); mark('HL');
+    CPU.tStates+=4; CPU.cycles++; return trace;
+  }
+  // CB-prefix: rotates / shifts / BIT / RES / SET
+  if(op===0xCB){
+    const sub = fetch();
+    const kind = (sub >> 6) & 3;    // 00 rot, 01 BIT, 10 RES, 11 SET
+    const field = (sub >> 3) & 7;
+    const rc = sub & 7;
+    const isHL = (rc === 6);
+    const hl = (CPU.H<<8)|CPU.L;
+    const v0 = isHL ? CPU.mem[hl] : r8read(rc);
+    let v = v0, carry = 0;
+    if (kind === 0){
+      switch(field){
+        case 0: carry = (v>>7)&1; v = ((v<<1)|carry) & 0xff; break;              // RLC
+        case 1: carry = v & 1;    v = ((v>>1)|(carry<<7)) & 0xff; break;         // RRC
+        case 2: { const c = (CPU.F & FC) ? 1 : 0; carry = (v>>7)&1;
+                  v = ((v<<1) | c) & 0xff; break; }                              // RL
+        case 3: { const c = (CPU.F & FC) ? 1 : 0; carry = v & 1;
+                  v = ((v>>1) | (c<<7)) & 0xff; break; }                         // RR
+        case 4: carry = (v>>7)&1; v = (v<<1) & 0xff; break;                      // SLA
+        case 5: carry = v & 1;    v = (v>>1) | (v & 0x80); break;                // SRA
+        case 6: carry = (v>>7)&1; v = ((v<<1)|1) & 0xff; break;                  // SLL (undoc)
+        case 7: carry = v & 1;    v = v>>1; break;                               // SRL
+      }
+      setFlag(FC, carry); setFlag(FN, false); setFlag(FH, false);
+      setFlag(FZ, (v & 0xff) === 0); setFlag(FS, (v & 0x80) !== 0);
+      setFlag(FP, parity8(v & 0xff));
+      if (isHL){ memW(hl, v); } else r8write(rc, v);
+      mark(isHL ? 'HL' : (rc===7?'AF': ['BC','BC','DE','DE','HL','HL'][rc] || 'AF'));
+      mark('AF');
+      CPU.tStates += isHL ? 15 : 8; CPU.cycles++; return trace;
+    }
+    if (kind === 1){                       // BIT b, r
+      const bit = (v >> field) & 1;
+      setFlag(FZ, bit === 0); setFlag(FS, field===7 && bit); setFlag(FP, bit === 0);
+      setFlag(FH, true); setFlag(FN, false);
+      mark('AF');
+      CPU.tStates += isHL ? 12 : 8; CPU.cycles++; return trace;
+    }
+    if (kind === 2){                       // RES b, r
+      v = v & ~(1 << field) & 0xff;
+      if (isHL){ memW(hl, v); } else r8write(rc, v);
+      CPU.tStates += isHL ? 15 : 8; CPU.cycles++; return trace;
+    }
+    // SET
+    v = (v | (1 << field)) & 0xff;
+    if (isHL){ memW(hl, v); } else r8write(rc, v);
+    CPU.tStates += isHL ? 15 : 8; CPU.cycles++; return trace;
+  }
+  // ED-prefix: misc
+  if(op===0xED){
+    const sub = fetch();
+    const hl = () => ((CPU.H<<8)|CPU.L);
+    const setHL = v => { CPU.H = (v>>8)&0xff; CPU.L = v & 0xff; };
+    // 16-bit LD rr,(nn) / LD (nn),rr : ED 4B/5B/6B/7B and ED 43/53/63/73
+    if ((sub & 0xCF) === 0x4B){        // LD rr, (nn)
+      const nn = fetch16();
+      const lo = CPU.mem[nn], hi = CPU.mem[(nn+1)&0xFFFF];
+      const code = (sub>>4)&3;
+      const v = lo | (hi<<8);
+      rpWrite(code, v);
+      mark(['BC','DE','HL','SP'][code]);
+      CPU.tStates += 20; CPU.cycles++; return trace;
+    }
+    if ((sub & 0xCF) === 0x43){        // LD (nn), rr
+      const nn = fetch16();
+      const code = (sub>>4)&3;
+      const v = rpRead(code);
+      memW(nn, v & 0xff); memW((nn+1)&0xFFFF, (v>>8)&0xff);
+      CPU.tStates += 20; CPU.cycles++; return trace;
+    }
+    // IM 0/1/2
+    if (sub === 0x46 || sub === 0x66){ CPU.IM = 0; CPU.tStates+=8; CPU.cycles++; return trace; }
+    if (sub === 0x56 || sub === 0x76){ CPU.IM = 1; CPU.tStates+=8; CPU.cycles++; return trace; }
+    if (sub === 0x5E || sub === 0x7E){ CPU.IM = 2; CPU.tStates+=8; CPU.cycles++; return trace; }
+    // LD I,A / LD R,A / LD A,I / LD A,R
+    if (sub === 0x47){ CPU.I = CPU.A; CPU.tStates+=9; CPU.cycles++; return trace; }
+    if (sub === 0x4F){ CPU.R = CPU.A; CPU.tStates+=9; CPU.cycles++; return trace; }
+    if (sub === 0x57){ CPU.A = CPU.I;
+      setFlag(FS, CPU.A & 0x80); setFlag(FZ, CPU.A === 0); setFlag(FH, false); setFlag(FN, false);
+      setFlag(FP, CPU.IFF2); mark('AF'); CPU.tStates+=9; CPU.cycles++; return trace; }
+    if (sub === 0x5F){ CPU.A = CPU.R;
+      setFlag(FS, CPU.A & 0x80); setFlag(FZ, CPU.A === 0); setFlag(FH, false); setFlag(FN, false);
+      setFlag(FP, CPU.IFF2); mark('AF'); CPU.tStates+=9; CPU.cycles++; return trace; }
+    // NEG
+    if (sub === 0x44 || sub === 0x4C || sub === 0x54 || sub === 0x5C
+     || sub === 0x64 || sub === 0x6C || sub === 0x74 || sub === 0x7C){
+      const a = CPU.A; const r = ((-a) & 0xff);
+      setFlag(FS, r & 0x80); setFlag(FZ, r === 0);
+      setFlag(FH, (0 - (a & 0x0f)) < 0); setFlag(FP, a === 0x80);
+      setFlag(FN, true); setFlag(FC, a !== 0);
+      CPU.A = r; mark('AF'); CPU.tStates+=8; CPU.cycles++; return trace;
+    }
+    // RETN / RETI
+    if (sub === 0x45 || sub === 0x4D || sub === 0x55 || sub === 0x5D
+     || sub === 0x65 || sub === 0x6D || sub === 0x75 || sub === 0x7D){
+      CPU.PC = pop16(); CPU.IFF1 = CPU.IFF2;
+      CPU.tStates+=14; CPU.cycles++; return trace;
+    }
+    // ADC HL, rr / SBC HL, rr
+    if ((sub & 0xCF) === 0x4A){            // ADC HL, rr
+      const code = (sub>>4)&3;
+      const a = hl(), b = rpRead(code), c = (CPU.F & FC) ? 1 : 0;
+      const r = a + b + c;
+      setFlag(FC, r > 0xffff); setFlag(FH, ((a&0x0fff)+(b&0x0fff)+c) > 0x0fff);
+      setFlag(FN, false);
+      setFlag(FS, (r & 0x8000) !== 0); setFlag(FZ, (r & 0xffff) === 0);
+      setFlag(FP, ((~(a^b) & (a^r)) & 0x8000) !== 0);
+      setHL(r & 0xffff); mark('HL'); mark('AF');
+      CPU.tStates+=15; CPU.cycles++; return trace;
+    }
+    if ((sub & 0xCF) === 0x42){            // SBC HL, rr
+      const code = (sub>>4)&3;
+      const a = hl(), b = rpRead(code), c = (CPU.F & FC) ? 1 : 0;
+      const r = (a - b - c) & 0xffffffff;
+      setFlag(FC, (a - b - c) < 0); setFlag(FH, ((a&0x0fff)-(b&0x0fff)-c) < 0);
+      setFlag(FN, true);
+      const r16 = r & 0xffff;
+      setFlag(FS, (r16 & 0x8000) !== 0); setFlag(FZ, r16 === 0);
+      setFlag(FP, (((a^b) & (a^r16)) & 0x8000) !== 0);
+      setHL(r16); mark('HL'); mark('AF');
+      CPU.tStates+=15; CPU.cycles++; return trace;
+    }
+    // Block moves: LDI (A0), LDD (A8), LDIR (B0), LDDR (B8)
+    if (sub === 0xA0 || sub === 0xA8 || sub === 0xB0 || sub === 0xB8){
+      const inc = (sub & 0x08) ? -1 : 1;
+      const repeat = (sub & 0x10) !== 0;
+      do {
+        const src = (CPU.H<<8)|CPU.L;
+        const dst = (CPU.D<<8)|CPU.E;
+        const v = CPU.mem[src];
+        memW(dst, v);
+        setHL((src + inc) & 0xffff);
+        const de2 = (dst + inc) & 0xffff; CPU.D = (de2>>8)&0xff; CPU.E = de2 & 0xff;
+        const bc  = (((CPU.B<<8)|CPU.C) - 1) & 0xffff;
+        CPU.B = (bc>>8)&0xff; CPU.C = bc & 0xff;
+        CPU.tStates += 16;
+        if (!repeat || bc === 0) break;
+      } while (true);
+      setFlag(FN, false); setFlag(FH, false);
+      setFlag(FP, ((CPU.B<<8)|CPU.C) !== 0);
+      mark('HL'); mark('DE'); mark('BC'); mark('AF');
+      CPU.cycles++; return trace;
+    }
+    // OUT (C), r / IN r, (C)
+    if ((sub & 0xC7) === 0x41){            // OUT (C), r
+      const rc = (sub>>3)&7; const v = rc===6 ? 0 : r8read(rc);
+      const port = (CPU.B<<8) | CPU.C;
+      BUS.send('cpu.port.out', { port, byte: v & 0xff });
+      CPU.tStates += 12; CPU.cycles++; return trace;
+    }
+    if ((sub & 0xC7) === 0x40){            // IN r, (C)
+      const rc = (sub>>3)&7;
+      const port = (CPU.B<<8) | CPU.C;
+      const v = (port & 0x01) === 0 ? readPortFE((port>>8)&0xff) : 0xff;
+      if (rc !== 6) r8write(rc, v);
+      setFlag(FS, v & 0x80); setFlag(FZ, v === 0); setFlag(FH, false); setFlag(FN, false);
+      setFlag(FP, parity8(v));
+      mark('AF');
+      CPU.tStates += 12; CPU.cycles++; return trace;
+    }
+    // Unknown ED sub-opcode — halt with info
+    CPU.halted = true; CPU.faultMsg = 'unknown ED '+hex2(sub)+' @ $'+hex4(pc0);
+    CPU.tStates += 8; CPU.cycles++; return trace;
+  }
+  // DD-prefix (IX) / FD-prefix (IY): minimal set
+  if(op===0xDD || op===0xFD){
+    const idxName = op===0xDD ? 'IX' : 'IY';
+    const sub = fetch();
+    const getIdx = () => CPU[idxName];
+    const setIdx = v => { CPU[idxName] = v & 0xffff; };
+    const rdDisp = () => { const d = fetch(); return (d & 0x80) ? d - 0x100 : d; };
+    // LD IX/IY, nn
+    if (sub === 0x21){ setIdx(fetch16()); CPU.tStates+=14; CPU.cycles++; return trace; }
+    // LD (nn), IX/IY
+    if (sub === 0x22){ const nn = fetch16(); memW(nn, getIdx() & 0xff); memW((nn+1)&0xFFFF, (getIdx()>>8)&0xff);
+                       CPU.tStates+=20; CPU.cycles++; return trace; }
+    // LD IX/IY, (nn)
+    if (sub === 0x2A){ const nn = fetch16(); setIdx(CPU.mem[nn] | (CPU.mem[(nn+1)&0xFFFF]<<8));
+                       CPU.tStates+=20; CPU.cycles++; return trace; }
+    // INC/DEC IX/IY
+    if (sub === 0x23){ setIdx((getIdx()+1) & 0xffff); CPU.tStates+=10; CPU.cycles++; return trace; }
+    if (sub === 0x2B){ setIdx((getIdx()-1) & 0xffff); CPU.tStates+=10; CPU.cycles++; return trace; }
+    // ADD IX/IY, rr   (rr = BC/DE/IX_IY/SP for 0x09/0x19/0x29/0x39)
+    if (sub === 0x09 || sub === 0x19 || sub === 0x29 || sub === 0x39){
+      const a = getIdx();
+      let b;
+      switch(sub){
+        case 0x09: b = (CPU.B<<8)|CPU.C; break;
+        case 0x19: b = (CPU.D<<8)|CPU.E; break;
+        case 0x29: b = getIdx(); break;
+        case 0x39: b = CPU.SP; break;
+      }
+      const r = a + b;
+      setFlag(FC, r > 0xffff); setFlag(FH, ((a&0x0fff)+(b&0x0fff)) > 0x0fff); setFlag(FN, false);
+      setIdx(r & 0xffff); mark('AF');
+      CPU.tStates+=15; CPU.cycles++; return trace;
+    }
+    // PUSH / POP IX/IY
+    if (sub === 0xE5){ push16(getIdx()); CPU.tStates+=15; CPU.cycles++; return trace; }
+    if (sub === 0xE1){ setIdx(pop16()); CPU.tStates+=14; CPU.cycles++; return trace; }
+    // JP (IX/IY)
+    if (sub === 0xE9){ CPU.PC = getIdx(); CPU.tStates+=8; CPU.cycles++; return trace; }
+    // LD (IX+d), n
+    if (sub === 0x36){ const d = rdDisp(); const n = fetch(); memW((getIdx()+d)&0xFFFF, n);
+                       CPU.tStates+=19; CPU.cycles++; return trace; }
+    // LD (IX+d), r
+    if ((sub & 0xF8) === 0x70 && sub !== 0x76){
+      const d = rdDisp(); const rc = sub & 7;
+      memW((getIdx()+d)&0xFFFF, r8read(rc));
+      CPU.tStates+=19; CPU.cycles++; return trace;
+    }
+    // LD r, (IX+d)
+    if ((sub & 0xC7) === 0x46 && (sub & 0x38) !== 0x30){
+      const d = rdDisp(); const rc = (sub>>3)&7;
+      r8write(rc, CPU.mem[(getIdx()+d)&0xFFFF]);
+      mark(rc===7 ? 'AF' : (['BC','BC','DE','DE','HL','HL'][rc] || 'AF'));
+      CPU.tStates+=19; CPU.cycles++; return trace;
+    }
+    // INC/DEC (IX+d)
+    if (sub === 0x34){ const d = rdDisp(); const a = (getIdx()+d) & 0xFFFF;
+      memW(a, inc8(CPU.mem[a])); mark('AF'); CPU.tStates+=23; CPU.cycles++; return trace; }
+    if (sub === 0x35){ const d = rdDisp(); const a = (getIdx()+d) & 0xFFFF;
+      memW(a, dec8(CPU.mem[a])); mark('AF'); CPU.tStates+=23; CPU.cycles++; return trace; }
+    // Unknown DD/FD sub — halt with info
+    CPU.halted = true; CPU.faultMsg = 'unknown '+idxName+' '+hex2(sub)+' @ $'+hex4(pc0);
+    CPU.tStates += 4; CPU.cycles++; return trace;
+  }
   // OUT (n), A — I/O write. Port address is (A<<8)|n on the real Z80.
   if(op===0xD3){
     const n = fetch();
@@ -1697,7 +1983,9 @@ function step(){
     trace.dataBus = CPU.A;
     CPU.tStates += 11; CPU.cycles++; return trace;
   }
-  // unknown
+  // unknown — halt with a message instead of silently consuming
+  CPU.halted = true;
+  CPU.faultMsg = 'unknown opcode '+hex2(op)+' @ $'+hex4(pc0);
   CPU.tStates += 4; CPU.cycles++;
   return trace;
 }
@@ -1903,12 +2191,52 @@ const btnAsm = document.getElementById('btnAsm');
 const btnStep = document.getElementById('btnStep');
 const btnRun = document.getElementById('btnRun');
 const btnReset = document.getElementById('btnReset');
+const btnRom = document.getElementById('btnRom');
+const romFile = document.getElementById('romFile');
+const romLbl = document.getElementById('romLbl');
 const speed = document.getElementById('speed');
 const speedV = document.getElementById('speedV');
 
 let assembled = null;   // {mem, origin, srcMap, symbols}
 let running = false;
 let runTimer = null;
+let loadedRom = null;   // { bytes: Uint8Array, name: string }
+
+/* ─── ROM loader ─── */
+btnRom.addEventListener('click', () => romFile.click());
+romFile.addEventListener('change', async e => {
+  const f = e.target.files && e.target.files[0];
+  if (!f) return;
+  const buf = await f.arrayBuffer();
+  loadRomBytes(new Uint8Array(buf), f.name);
+});
+function loadRomBytes(bytes, name){
+  if (bytes.length > 0x10000){
+    footSys.textContent = 'ROM too large (' + bytes.length + ' B)';
+    return;
+  }
+  stopRun();
+  // Fresh 64 KB memory with the ROM at $0000 and the rest zeroed.
+  const mem = new Uint8Array(0x10000);
+  mem.set(bytes, 0);
+  cpuReset(mem, 0);
+  CPU.romEnd = Math.min(bytes.length, 0x4000);  // first 16 KB write-protected
+  loadedRom = { bytes, name };
+  assembled = { mem, origin: 0, srcMap: {}, symbols: {} };
+  romLbl.textContent = name + ' · ' + (bytes.length>>10) + ' KB';
+  footSys.textContent = 'ROM loaded: ' + name + ' (' + bytes.length + ' B) · PC=$0000';
+  setStatus('idle');
+  updateAll(null);
+  BUS.send('cpu.rom', { name, length: bytes.length });
+}
+window.addEventListener('dragover', e => e.preventDefault());
+window.addEventListener('drop', async e => {
+  e.preventDefault();
+  const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+  if (!f) return;
+  const buf = await f.arrayBuffer();
+  loadRomBytes(new Uint8Array(buf), f.name);
+});
 
 function speedHzFromSlider(){
   const v = +speed.value / 100;              // 0..1
@@ -1970,7 +2298,9 @@ function doStep(){
   highlightActiveLine();
   if(CPU.halted){
     setStatus('halted');
-    footSys.textContent = 'HALT at $' + ((CPU.PC-1)&0xffff).toString(16).toUpperCase().padStart(4,'0');
+    footSys.textContent = CPU.faultMsg
+      ? 'FAULT · ' + CPU.faultMsg
+      : 'HALT at $' + ((CPU.PC-1)&0xffff).toString(16).toUpperCase().padStart(4,'0');
     footOut.textContent = `A=$${CPU.A.toString(16).toUpperCase().padStart(2,'0')} (${CPU.A})`;
     stopRun();
   } else {
@@ -2007,7 +2337,9 @@ function startRun(){
     updateAll(null);
     highlightActiveLine();
     if(CPU.halted){ stopRun(); setStatus('halted');
-      footSys.textContent = 'HALT at $' + ((CPU.PC-1)&0xffff).toString(16).toUpperCase().padStart(4,'0');
+      footSys.textContent = CPU.faultMsg
+        ? 'FAULT · ' + CPU.faultMsg
+        : 'HALT at $' + ((CPU.PC-1)&0xffff).toString(16).toUpperCase().padStart(4,'0');
       footOut.textContent = `A=$${CPU.A.toString(16).toUpperCase().padStart(2,'0')} (${CPU.A})`;
     }
   }, interval);
