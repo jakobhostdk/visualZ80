@@ -2356,33 +2356,58 @@ btnRom.addEventListener('click', () => romFile.click());
 /* Preinstalled Spectrum 48K ROM — fetched from this origin. Produced
    from spectrum48.asm by the Assemble Spectrum ROM step in CI. */
 const btnSpectrum = document.getElementById('btnSpectrum');
+console.log('[spectrum] button mounted:', !!btnSpectrum);
+
 async function loadSpectrumRom(){
+  console.log('[spectrum] click');
+  // Flash the button so the user has unmistakable feedback.
+  if (btnSpectrum){
+    btnSpectrum.style.background = '#ff7adb';
+    btnSpectrum.style.color = '#001609';
+    setTimeout(() => { btnSpectrum.style.background = ''; btnSpectrum.style.color = ''; }, 250);
+  }
   const url = new URL('48.rom', location.href).href;
+  setStatus('loading');
   footSys.textContent = 'fetching ' + url + ' …';
+
+  // Abort if the fetch doesn't come back in 15 s (iframes under some
+  // corporate proxies silently hang instead of erroring).
+  const ctl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+  const timer = ctl ? setTimeout(() => ctl.abort(), 15000) : null;
+
   let r;
-  try { r = await fetch(url, { cache: 'no-cache' }); }
+  try { r = await fetch(url, { cache: 'no-cache', signal: ctl && ctl.signal }); }
   catch (e){
+    if (timer) clearTimeout(timer);
     footSys.textContent = 'fetch failed: ' + (e && e.message ? e.message : String(e));
-    console.error('spectrum rom fetch error', e);
+    console.error('[spectrum] fetch error', e);
+    setStatus('idle');
     return;
   }
+  if (timer) clearTimeout(timer);
   if (!r || !r.ok){
     footSys.textContent = 'fetch returned ' + (r ? r.status + ' ' + r.statusText : '(no response)');
+    setStatus('idle');
     return;
   }
   let buf;
   try { buf = await r.arrayBuffer(); }
   catch (e){
     footSys.textContent = 'arrayBuffer failed: ' + (e && e.message ? e.message : String(e));
+    setStatus('idle');
     return;
   }
   if (buf.byteLength !== 16384){
     footSys.textContent = 'bad 48.rom size: ' + buf.byteLength + ' B';
+    setStatus('idle');
     return;
   }
+  console.log('[spectrum] loaded 16384 B');
   loadRomBytes(new Uint8Array(buf), 'spectrum48.rom');
 }
-btnSpectrum.addEventListener('click', loadSpectrumRom);
+if (btnSpectrum) btnSpectrum.addEventListener('click', loadSpectrumRom);
+// Convenience: `window.loadSpectrum()` in devtools to invoke from anywhere.
+window.loadSpectrum = loadSpectrumRom;
 romFile.addEventListener('change', async e => {
   const f = e.target.files && e.target.files[0];
   if (!f) return;
