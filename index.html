@@ -658,41 +658,52 @@
    stack, DJNZ, conditional branches, ADD HL, EX DE,HL).
 ============================================================ */
 
-/* ───────── BUS: shared-origin relay via visualzx.traeck.it/bus.html ─────────
-   A hidden iframe on that single origin uses BroadcastChannel to shuttle
-   events between every tab/iframe that embeds it, regardless of whether
-   we're inside the visualzx deck or in a standalone tab. */
+/* ───────── BUS: dual-path hub bridged through visualzx.traeck.it ─────────
+   When this page is embedded in the visualzx deck, window.parent is the
+   deck and postMessage reaches it directly. When this page is in its own
+   tab, we spin up a hidden bus.html iframe (same origin as the deck) and
+   route through its BroadcastChannel. The deck bridges the two paths. */
 const BUS = makeBus('z80', 'z80 · cpu emulator');
 function makeBus(ID, roleDesc){
-  const BUS_URL = 'https://visualzx.traeck.it/bus.html';
   const listeners = new Map();
-  const bus = document.createElement('iframe');
-  bus.src = BUS_URL;
-  bus.style.cssText = 'position:fixed;left:-9999px;top:-9999px;width:1px;height:1px;border:0;opacity:0;pointer-events:none';
-  bus.setAttribute('aria-hidden','true'); bus.title = 'visualzx bus relay';
-  document.documentElement.appendChild(bus);
-  let ready = false; const queue = [];
-  bus.addEventListener('load', () => {
-    ready = true;
-    for (const m of queue){ try { bus.contentWindow.postMessage(m, '*'); } catch(_){} }
-    queue.length = 0;
-  });
+  const inIframe = window.parent !== window;
+  let bus = null, ready = false; const queue = [];
+  if (!inIframe){
+    bus = document.createElement('iframe');
+    bus.src = 'https://visualzx.traeck.it/bus.html';
+    bus.style.cssText = 'position:fixed;left:-9999px;top:-9999px;width:1px;height:1px;border:0;opacity:0;pointer-events:none';
+    bus.setAttribute('aria-hidden','true'); bus.title = 'visualzx bus relay';
+    document.documentElement.appendChild(bus);
+    bus.addEventListener('load', () => {
+      ready = true;
+      for (const m of queue){ try { bus.contentWindow.postMessage(m, '*'); } catch(_){} }
+      queue.length = 0;
+    });
+  }
   function send(t, data){
     const m = { t, data, from:ID };
-    if (ready && bus.contentWindow){
+    if (inIframe){
+      try { window.parent.postMessage(m, '*'); } catch(_){}
+    } else if (ready && bus && bus.contentWindow){
       try { bus.contentWindow.postMessage(m, '*'); } catch(_){}
-    } else queue.push(m);
+    } else {
+      queue.push(m);
+    }
   }
   function on(t, cb){ listeners.set(t, cb); }
   window.addEventListener('message', e => {
-    if (e.source !== bus.contentWindow) return;
     const m = e.data;
     if (!m || typeof m !== 'object' || !m.t || m.from === ID) return;
+    // Accept parent in in-iframe mode, accept bus iframe in popped mode
+    if (inIframe){
+      if (e.source !== window.parent) return;
+    } else {
+      if (!bus || e.source !== bus.contentWindow) return;
+    }
     const cb = listeners.get(m.t);
     if (cb) cb(m.data, m);
   });
-  // Delay the hello until the iframe has a chance to load.
-  setTimeout(() => send('hello', { role: roleDesc }), 200);
+  setTimeout(() => send('hello', { role: roleDesc, inIframe }), inIframe ? 0 : 200);
   return { send, on };
 }
 
