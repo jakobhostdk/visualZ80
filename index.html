@@ -2446,6 +2446,18 @@ window.addEventListener('drop', async e => {
   loadRomBytes(new Uint8Array(buf), f.name);
 });
 
+/* ─── Screen RAM snapshot pump ───
+   The ULA only hears about addresses we write during a batch — if the
+   ROM finishes drawing the screen and then sits in an idle loop, the
+   screen won't update again. Periodically dump the full display file
+   so the ULA (and any late-joining listener) catches up. */
+setInterval(() => {
+  if (!loadedRom || !running) return;
+  const bytes = new Array(0x1B00);
+  for (let i = 0; i < 0x1B00; i++) bytes[i] = CPU.mem[0x4000 + i] & 0xFF;
+  BUS.send('mem.bulk', { start: 0x4000, length: 0x1B00, bytes });
+}, 250);
+
 /* ─── 50 Hz /INT driver — only active while a ROM is running ─── */
 setInterval(() => {
   if (!loadedRom || !running) return;
