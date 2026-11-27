@@ -1711,6 +1711,41 @@ function step(){
   // DI / EI
   if(op===0xF3){ CPU.IFF1 = CPU.IFF2 = 0; CPU.tStates+=4; CPU.cycles++; return trace; }
   if(op===0xFB){ CPU.IFF1 = CPU.IFF2 = 1; CPU.tStates+=4; CPU.cycles++; return trace; }
+  // DAA — decimal adjust accumulator
+  if(op===0x27){
+    let a = CPU.A;
+    const c = (CPU.F & FC) !== 0;
+    const h = (CPU.F & FH) !== 0;
+    const n = (CPU.F & FN) !== 0;
+    let add = 0;
+    if ((a & 0x0F) > 9 || h) add |= 0x06;
+    if (a > 0x99 || c) add |= 0x60;
+    const newA = ((n ? (a - add) : (a + add)) & 0xFF);
+    setFlag(FC, c || a > 0x99);
+    setFlag(FH, ((a ^ newA) & 0x10) !== 0);
+    setFlag(FS, (newA & 0x80) !== 0);
+    setFlag(FZ, newA === 0);
+    setFlag(FP, parity8(newA));
+    CPU.A = newA; mark('AF');
+    CPU.tStates += 4; CPU.cycles++; return trace;
+  }
+  // CPL — one's complement of A
+  if(op===0x2F){
+    CPU.A = (~CPU.A) & 0xFF;
+    setFlag(FH, true); setFlag(FN, true);
+    mark('AF'); CPU.tStates += 4; CPU.cycles++; return trace;
+  }
+  // SCF — set carry
+  if(op===0x37){
+    setFlag(FC, true); setFlag(FN, false); setFlag(FH, false);
+    mark('AF'); CPU.tStates += 4; CPU.cycles++; return trace;
+  }
+  // CCF — complement carry
+  if(op===0x3F){
+    const oldC = (CPU.F & FC) !== 0;
+    setFlag(FH, oldC); setFlag(FC, !oldC); setFlag(FN, false);
+    mark('AF'); CPU.tStates += 4; CPU.cycles++; return trace;
+  }
   // EX AF, AF'
   if(op===0x08){
     let t;
@@ -1873,14 +1908,14 @@ function step(){
       mark('HL'); mark('DE'); mark('BC'); mark('AF');
       CPU.cycles++; return trace;
     }
-    // OUT (C), r / IN r, (C)
-    if ((sub & 0xC7) === 0x41){            // OUT (C), r
+    // OUT (C), r / IN r, (C)   (rc=6 is special: ED 70 reads+discards, ED 71 writes 0)
+    if ((sub & 0xC7) === 0x41){            // OUT (C), r / OUT (C), 0 for sub=71
       const rc = (sub>>3)&7; const v = rc===6 ? 0 : r8read(rc);
       const port = (CPU.B<<8) | CPU.C;
       BUS.send('cpu.port.out', { port, byte: v & 0xff });
       CPU.tStates += 12; CPU.cycles++; return trace;
     }
-    if ((sub & 0xC7) === 0x40){            // IN r, (C)
+    if ((sub & 0xC7) === 0x40){            // IN r, (C) / IN (C) discard for sub=70
       const rc = (sub>>3)&7;
       const port = (CPU.B<<8) | CPU.C;
       const v = (port & 0x01) === 0 ? readPortFE((port>>8)&0xff) : 0xff;
@@ -1953,6 +1988,57 @@ function step(){
       memW(a, inc8(CPU.mem[a])); mark('AF'); CPU.tStates+=23; CPU.cycles++; return trace; }
     if (sub === 0x35){ const d = rdDisp(); const a = (getIdx()+d) & 0xFFFF;
       memW(a, dec8(CPU.mem[a])); mark('AF'); CPU.tStates+=23; CPU.cycles++; return trace; }
+    // 8-bit ALU with (IX+d): ADD, ADC, SUB, SBC, AND, XOR, OR, CP
+    if ((sub & 0xC7) === 0x86){
+      const al = (sub >> 3) & 7;
+      const d = rdDisp();
+      const v = CPU.mem[(getIdx()+d) & 0xFFFF];
+      alu8(al, v);
+      mark('AF'); CPU.tStates += 19; CPU.cycles++; return trace;
+    }
+    // DD CB d sub — bit ops on (IX+d). sub form matches CB prefix.
+    if (sub === 0xCB){
+      const d = rdDisp();
+      const sub2 = fetch();
+      const kind = (sub2 >> 6) & 3;
+      const field = (sub2 >> 3) & 7;
+      const addr = (getIdx() + d) & 0xFFFF;
+      const v0 = CPU.mem[addr];
+      let v = v0, carry = 0;
+      if (kind === 0){
+        switch(field){
+          case 0: carry = (v>>7)&1; v = ((v<<1)|carry) & 0xff; break;
+          case 1: carry = v & 1;    v = ((v>>1)|(carry<<7)) & 0xff; break;
+          case 2: { const c = (CPU.F & FC) ? 1 : 0; carry = (v>>7)&1;
+                    v = ((v<<1) | c) & 0xff; break; }
+          case 3: { const c = (CPU.F & FC) ? 1 : 0; carry = v & 1;
+                    v = ((v>>1) | (c<<7)) & 0xff; break; }
+          case 4: carry = (v>>7)&1; v = (v<<1) & 0xff; break;
+          case 5: carry = v & 1;    v = (v>>1) | (v & 0x80); break;
+          case 6: carry = (v>>7)&1; v = ((v<<1)|1) & 0xff; break;
+          case 7: carry = v & 1;    v = v>>1; break;
+        }
+        setFlag(FC, carry); setFlag(FN, false); setFlag(FH, false);
+        setFlag(FZ, (v & 0xff) === 0); setFlag(FS, (v & 0x80) !== 0);
+        setFlag(FP, parity8(v & 0xff));
+        memW(addr, v); mark('AF');
+      } else if (kind === 1){                 // BIT b,(IX+d)
+        const bit = (v >> field) & 1;
+        setFlag(FZ, bit === 0); setFlag(FP, bit === 0);
+        setFlag(FS, field===7 && bit); setFlag(FH, true); setFlag(FN, false);
+        mark('AF');
+      } else if (kind === 2){                 // RES b,(IX+d)
+        memW(addr, v & ~(1 << field) & 0xFF);
+      } else {                                 // SET b,(IX+d)
+        memW(addr, (v | (1 << field)) & 0xFF);
+      }
+      CPU.tStates += 23; CPU.cycles++; return trace;
+    }
+    // LD IX_H, n / LD IX_L, n  (DD 26 n / DD 2E n) — minimal; store in high/low byte
+    if (sub === 0x26){ const n = fetch(); setIdx((getIdx() & 0x00FF) | ((n & 0xFF) << 8));
+                       CPU.tStates+=11; CPU.cycles++; return trace; }
+    if (sub === 0x2E){ const n = fetch(); setIdx((getIdx() & 0xFF00) | (n & 0xFF));
+                       CPU.tStates+=11; CPU.cycles++; return trace; }
     // Unknown DD/FD sub — halt with info
     CPU.halted = true; CPU.faultMsg = 'unknown '+idxName+' '+hex2(sub)+' @ $'+hex4(pc0);
     CPU.tStates += 4; CPU.cycles++; return trace;
@@ -2237,6 +2323,23 @@ window.addEventListener('drop', async e => {
   const buf = await f.arrayBuffer();
   loadRomBytes(new Uint8Array(buf), f.name);
 });
+
+/* ─── 50 Hz /INT driver — only active while a ROM is running ─── */
+setInterval(() => {
+  if (!loadedRom || !running || CPU.halted) return;
+  if (!CPU.IFF1) return;
+  // Real-hardware IM 1 behaviour: disable interrupts, push PC, jump to $0038
+  CPU.IFF1 = CPU.IFF2 = 0;
+  push16(CPU.PC);
+  if (CPU.IM === 0 || CPU.IM === 1) CPU.PC = 0x0038;
+  else if (CPU.IM === 2){
+    // IM 2: fetch jump vector from (I<<8 | 0xFF)
+    const vec = (CPU.I << 8) | 0xFF;
+    CPU.PC = CPU.mem[vec] | (CPU.mem[(vec+1)&0xFFFF] << 8);
+  }
+  CPU.tStates += 19;
+  BUS.send('cpu.int', {});
+}, 20);
 
 function speedHzFromSlider(){
   const v = +speed.value / 100;              // 0..1
