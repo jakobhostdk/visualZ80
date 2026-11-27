@@ -203,7 +203,7 @@
   .tok-com{color:var(--ink-dim); font-style:italic}
 
   .controls{
-    display:grid; grid-template-columns:repeat(4,1fr); gap:1px;
+    display:grid; grid-template-columns:repeat(5,1fr); gap:1px;
     background:var(--rule); border-top:1px solid var(--rule);
   }
   .controls button{
@@ -218,6 +218,8 @@
   .controls button[data-k="asm"]:hover{background:#231806; color:#ffd56b}
   .controls button[data-k="run"]{color:var(--phos)}
   .controls button[data-k="stop"]{color:var(--red)}
+  .controls button[data-k="rom"]{color:var(--cyan)}
+  .controls button[data-k="rom"]:hover{background:#0a1a24; color:#9be0ff}
   .speed{
     display:flex; align-items:center; gap:10px;
     padding:10px 14px;
@@ -532,25 +534,20 @@
       </div>
 
       <div class="controls">
-        <button data-k="asm" id="btnAsm">Assemble</button>
+        <button data-k="asm"  id="btnAsm">Assemble</button>
         <button data-k="step" id="btnStep">Step</button>
-        <button data-k="run" id="btnRun">Run</button>
+        <button data-k="run"  id="btnRun">Run</button>
         <button data-k="stop" id="btnReset">Reset</button>
+        <button data-k="rom"  id="btnRom">Load ROM</button>
+        <input type="file" id="romFile" accept=".rom,.bin,application/octet-stream" style="display:none">
       </div>
       <div class="speed">
         <span>Clock</span>
         <input type="range" id="speed" min="0" max="100" value="55">
         <span class="sv" id="speedV">8 Hz</span>
-      </div>
-      <div class="speed" style="border-top:0; padding-top:0">
-        <span>ROM</span>
-        <button id="btnRom" style="font:inherit; font-size:10px; letter-spacing:.3em;
-          text-transform:uppercase; background:transparent; border:1px solid var(--rule);
-          color:var(--amber); padding:4px 10px; cursor:pointer">Load .rom</button>
+        <span style="color:var(--cyan); letter-spacing:.2em; font-size:9px">ROM:</span>
         <span id="romLbl" class="sv" style="font-size:11px; letter-spacing:.2em;
-          color:var(--ink-dim); flex:1; text-align:right">none</span>
-        <input type="file" id="romFile" accept=".rom,.bin,application/octet-stream"
-          style="display:none">
+          color:var(--ink-dim); min-width:70px; text-align:right">none</span>
       </div>
     </section>
 
