@@ -658,27 +658,43 @@
    stack, DJNZ, conditional branches, ADD HL, EX DE,HL).
 ============================================================ */
 
-/* ───────── BUS: talk to sibling iframes through visualzx ───────── */
-const BUS = (() => {
-  const ID = 'z80';
+/* ───────── BUS: shared-origin relay via visualzx.traeck.it/bus.html ─────────
+   A hidden iframe on that single origin uses BroadcastChannel to shuttle
+   events between every tab/iframe that embeds it, regardless of whether
+   we're inside the visualzx deck or in a standalone tab. */
+const BUS = makeBus('z80', 'z80 · cpu emulator');
+function makeBus(ID, roleDesc){
+  const BUS_URL = 'https://visualzx.traeck.it/bus.html';
   const listeners = new Map();
+  const bus = document.createElement('iframe');
+  bus.src = BUS_URL;
+  bus.style.cssText = 'position:fixed;left:-9999px;top:-9999px;width:1px;height:1px;border:0;opacity:0;pointer-events:none';
+  bus.setAttribute('aria-hidden','true'); bus.title = 'visualzx bus relay';
+  document.documentElement.appendChild(bus);
+  let ready = false; const queue = [];
+  bus.addEventListener('load', () => {
+    ready = true;
+    for (const m of queue){ try { bus.contentWindow.postMessage(m, '*'); } catch(_){} }
+    queue.length = 0;
+  });
   function send(t, data){
     const m = { t, data, from:ID };
-    try { window.parent.postMessage(m, '*'); } catch(_){}
-    if (window.opener && window.opener !== window){
-      try { window.opener.postMessage(m, '*'); } catch(_){}
-    }
+    if (ready && bus.contentWindow){
+      try { bus.contentWindow.postMessage(m, '*'); } catch(_){}
+    } else queue.push(m);
   }
   function on(t, cb){ listeners.set(t, cb); }
   window.addEventListener('message', e => {
+    if (e.source !== bus.contentWindow) return;
     const m = e.data;
     if (!m || typeof m !== 'object' || !m.t || m.from === ID) return;
     const cb = listeners.get(m.t);
     if (cb) cb(m.data, m);
   });
-  send('hello', { role:'z80 · cpu emulator' });
+  // Delay the hello until the iframe has a chance to load.
+  setTimeout(() => send('hello', { role: roleDesc }), 200);
   return { send, on };
-})();
+}
 
 /* Cache of the latest keyboard state received via the bus. Each row of
    the Spectrum matrix returns a byte (bits 0..4 = columns, 0 = pressed). */
