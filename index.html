@@ -693,7 +693,13 @@ function makeBus(ID, roleDesc){
     setTimeout(connect, backoff);
     backoff = Math.min(backoff * 2, 15000);
   }
+  // Events whose loss is harmless if the socket is already backlogged.
+  // (per-step/per-write chatter — reconstructable from mem.bulk snapshots)
+  const DROPPABLE = new Set(['mem.write', 'cpu.step']);
+  const DROP_WHEN_BUFFERED_BYTES = 1 << 20; // 1 MB
   function send(t, data){
+    if (ws && ws.readyState === 1 && DROPPABLE.has(t)
+        && ws.bufferedAmount > DROP_WHEN_BUFFERED_BYTES) return;
     const m = JSON.stringify({ t, data, from:ID });
     if (ws && ws.readyState === 1){ try { ws.send(m); } catch(_){ queue.push(m); } }
     else queue.push(m);
@@ -2621,13 +2627,23 @@ function startRun(){
    instructions per second on a modern laptop. */
 let runRaf = null;
 function startRunMax(){
-  const BUDGET_MS = 12;
+  // Keep each slice short enough that the main thread can service the
+  // WebSocket, /INT timer, mem.bulk pump and painting between frames.
+  const BUDGET_MS = 6;
   const frame = () => {
     if (!running) { runRaf = null; return; }
     if (CPU.halted){
+      // HALT with interrupts disabled is a true deadlock — no /INT can
+      // wake it. Treat as fatal so the tab doesn't idle-spin forever.
+      if (!CPU.IFF1){
+        stopRun(); setStatus('halted');
+        footSys.textContent = 'HALT with IFF1=0 (uninterruptible) at $'
+          + ((CPU.PC-1)&0xffff).toString(16).toUpperCase().padStart(4,'0');
+        return;
+      }
       if (loadedRom && !CPU.faultMsg){
-        footSys.textContent = 'waiting for /INT …';
-        runRaf = setTimeout(frame, 5);
+        footSys.textContent = 'HALT · waiting for /INT …';
+        runRaf = setTimeout(frame, 20);  // wait one frame worth
         return;
       }
       stopRun(); setStatus('halted');
@@ -2636,28 +2652,24 @@ function startRunMax(){
         : 'HALT at $' + ((CPU.PC-1)&0xffff).toString(16).toUpperCase().padStart(4,'0');
       return;
     }
-    const batchWrites = [];
     const t0 = performance.now();
     let count = 0;
     let lastTrace = null;
     while (!CPU.halted && (performance.now() - t0) < BUDGET_MS){
       const t = step();
       lastTrace = t;
-      if (t && t.writes.length) for (const a of t.writes) batchWrites.push(a);
       count++;
-      if (count >= 200000) break;   // safety bound per batch
+      if (count >= 50000) break;   // safety bound per batch
     }
     if (lastTrace) animateTrace(lastTrace);
+    // In MAX mode we don't emit per-write mem.write events — the 4 Hz
+    // mem.bulk snapshot pump covers the ULA's needs, and per-write
+    // broadcasts were flooding the bus (hundreds of thousands/sec).
     BUS.send('cpu.step', { pc: CPU.PC, cycles: CPU.cycles });
-    const seen = new Set();
-    for (let i = batchWrites.length - 1; i >= 0 && seen.size < 4096; i--){
-      const a = batchWrites[i] & 0xFFFF;
-      if (seen.has(a)) continue; seen.add(a);
-      BUS.send('mem.write', { addr: a, byte: CPU.mem[a] & 0xFF });
-    }
     updateAll(null);
     highlightActiveLine();
-    runRaf = setTimeout(frame, 0);
+    // setTimeout(_, 4) == browser minimum clamp; explicit for clarity.
+    runRaf = setTimeout(frame, 4);
   };
   runRaf = setTimeout(frame, 0);
 }
