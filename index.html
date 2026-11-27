@@ -520,6 +520,7 @@
         <button data-sample="fib">FIBONACCI</button>
         <button data-sample="mul">MUL BY ADD</button>
         <button data-sample="count">COUNTDOWN</button>
+        <button data-sample="border">BORDER ∞</button>
       </div>
 
       <div class="code-wrap">
@@ -649,6 +650,54 @@
    stack, DJNZ, conditional branches, ADD HL, EX DE,HL).
 ============================================================ */
 
+/* ───────── BUS: talk to sibling iframes through visualzx ───────── */
+const BUS = (() => {
+  const ID = 'z80';
+  const listeners = new Map();
+  function send(t, data){
+    try { window.parent.postMessage({ t, data, from:ID }, '*'); } catch(_){}
+  }
+  function on(t, cb){ listeners.set(t, cb); }
+  window.addEventListener('message', e => {
+    const m = e.data;
+    if (!m || typeof m !== 'object' || !m.t || m.from === ID) return;
+    const cb = listeners.get(m.t);
+    if (cb) cb(m.data, m);
+  });
+  send('hello', { role:'z80 · cpu emulator' });
+  return { send, on };
+})();
+
+/* Cache of the latest keyboard state received via the bus. Each row of
+   the Spectrum matrix returns a byte (bits 0..4 = columns, 0 = pressed). */
+const KBD_ROWS = [
+  ['CAPS','Z','X','C','V'],
+  ['A','S','D','F','G'],
+  ['Q','W','E','R','T'],
+  ['1','2','3','4','5'],
+  ['0','9','8','7','6'],
+  ['P','O','I','U','Y'],
+  ['ENT','L','K','J','H'],
+  ['SPC','SYM','M','N','B'],
+];
+let externalPressed = new Set();
+BUS.on('kbd.state', d => { externalPressed = new Set(d.pressed || []); });
+BUS.on('kbd.press',  d => { if (d && d.key) externalPressed.add(d.key); });
+BUS.on('kbd.release',d => { if (d && d.key) externalPressed.delete(d.key); });
+/* Compute the IN $FE return byte given the address-high selector A8..A15.
+   Any row whose matching address-line is LOW is scanned. */
+function readPortFE(addrHigh){
+  let byte = 0x1F;
+  for (let r=0; r<8; r++){
+    if (((addrHigh >> r) & 1) === 0){
+      for (let c=0; c<5; c++){
+        if (externalPressed.has(KBD_ROWS[r][c])) byte &= ~(1 << c);
+      }
+    }
+  }
+  return (byte & 0x1F) | 0xA0;   // bits 5=1, 6=EAR (idle=1), 7=1
+}
+
 /* ───────── sample programs ───────── */
 const SAMPLES = {
   sum: `; Sum 1..10 into A (expect 55 = $37)
@@ -693,11 +742,26 @@ LOOP:
 TICK:
     LD A, B
     DEC A
-    RET`
+    RET`,
+  border: `; Cycle the Spectrum border through the ZX bus.
+; OUT (254),A drives port \$FE — the sibling ULA + TV iframes
+; paint the border colour in lock-step.
+    ORG $0000
+    LD B, 0          ; colour index
+LOOP:
+    LD A, B
+    AND 7            ; keep only 3 colour bits
+    OUT (254), A     ; → ula / tv over the bus
+    LD C, 40         ; coarse delay
+DLY:
+    DEC C
+    JR NZ, DLY
+    INC B
+    JR LOOP`
 };
 
 /* ───────── syntax highlighter ───────── */
-const MN_SET = new Set(('NOP HALT LD ADD ADC SUB SBC AND OR XOR CP INC DEC JP JR DJNZ CALL RET PUSH POP EX EI DI RLCA RRCA RLA RRA').split(' '));
+const MN_SET = new Set(('NOP HALT LD ADD ADC SUB SBC AND OR XOR CP INC DEC JP JR DJNZ CALL RET PUSH POP EX EI DI RLCA RRCA RLA RRA IN OUT').split(' '));
 const REG_SET = new Set(('A B C D E H L F BC DE HL SP PC AF IX IY I R').split(' '));
 const DIR_SET = new Set(('ORG DB DW EQU END').split(' '));
 const COND_SET = new Set(('NZ Z NC C PO PE P M').split(' '));
@@ -961,6 +1025,21 @@ function encodeInstr(mn, args, pc, sym){
   if(mn==='RRA')  return [0x1F];
   if(mn==='DI')   return [0xF3];
   if(mn==='EI')   return [0xFB];
+
+  // OUT (n), A
+  if(mn==='OUT'){
+    if(a0.startsWith('(') && a0.endsWith(')') && a1==='A'){
+      const n = num(args[0].slice(1,-1).trim()) & 0xff;
+      return [0xD3, n];
+    }
+  }
+  // IN A, (n)
+  if(mn==='IN'){
+    if(a0==='A' && a1.startsWith('(') && a1.endsWith(')')){
+      const n = num(args[1].slice(1,-1).trim()) & 0xff;
+      return [0xDB, n];
+    }
+  }
 
   if(mn==='LD'){
     // LD rr,nn
@@ -1569,6 +1648,32 @@ function step(){
     mark('DE'); mark('HL');
     CPU.tStates += 4; CPU.cycles++; return trace;
   }
+  // OUT (n), A — I/O write. Port address is (A<<8)|n on the real Z80.
+  if(op===0xD3){
+    const n = fetch();
+    const port = ((CPU.A & 0xFF) << 8) | n;
+    trace.mnemonic = `OUT ($${n.toString(16).toUpperCase().padStart(2,'0')}), A`;
+    CPU.lastMnemonic = 'OUT';
+    BUS.send('cpu.port.out', { port, byte: CPU.A & 0xFF });
+    CPU.tStates += 11; CPU.cycles++; return trace;
+  }
+  // IN A, (n) — I/O read. Reads from port (A<<8)|n. On the Spectrum any
+  // even port works as $FE; the kbd row is selected by A8..A15 on the bus.
+  if(op===0xDB){
+    const n = fetch();
+    const port = ((CPU.A & 0xFF) << 8) | n;
+    trace.mnemonic = `IN A, ($${n.toString(16).toUpperCase().padStart(2,'0')})`;
+    CPU.lastMnemonic = 'IN';
+    if ((port & 0x01) === 0){
+      // ULA / keyboard port — return byte for the current scan row
+      CPU.A = readPortFE((port >> 8) & 0xFF);
+    } else {
+      CPU.A = 0xFF;
+    }
+    mark('AF');
+    trace.dataBus = CPU.A;
+    CPU.tStates += 11; CPU.cycles++; return trace;
+  }
   // unknown
   CPU.tStates += 4; CPU.cycles++;
   return trace;
@@ -1831,7 +1936,10 @@ function doStep(){
   if(!assembled && !doAssemble()) return;
   if(CPU.halted) return;
   const t = step();
-  if(t) animateTrace(t);
+  if(t){
+    animateTrace(t);
+    BUS.send('cpu.step', { pc: CPU.PC, pcBefore: t.pc0, op: t.op, mn: t.mnemonic, cycles: CPU.cycles });
+  }
   updateAll(t);
   highlightActiveLine();
   if(CPU.halted){
@@ -1858,6 +1966,8 @@ function startRun(){
       const t = step();
       if(i === n-1) animateTrace(t);
     }
+    // broadcast one cpu.step per tick (not per instruction) to keep bus noise sane
+    BUS.send('cpu.step', { pc: CPU.PC, cycles: CPU.cycles });
     updateAll(null);
     highlightActiveLine();
     if(CPU.halted){ stopRun(); setStatus('halted');
