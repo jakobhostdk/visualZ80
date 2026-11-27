@@ -1710,6 +1710,20 @@ function step(){
     CPU.PC = pop16();
     mark('SP'); CPU.tStates += 10; CPU.cycles++; return trace;
   }
+  // Conditional CALL cc, nn
+  if((op & 0xC7) === 0xC4){
+    const c = (op>>3)&7; const nn = fetch16();
+    if(cond(c)){ push16(CPU.PC); CPU.PC = nn; mark('SP'); CPU.tStates += 17; }
+    else { CPU.tStates += 10; }
+    CPU.cycles++; return trace;
+  }
+  // Conditional RET cc
+  if((op & 0xC7) === 0xC0){
+    const c = (op>>3)&7;
+    if(cond(c)){ CPU.PC = pop16(); mark('SP'); CPU.tStates += 11; }
+    else { CPU.tStates += 5; }
+    CPU.cycles++; return trace;
+  }
   // PUSH / POP
   if((op & 0xCF) === 0xC5){
     const c = (op>>4)&3;
