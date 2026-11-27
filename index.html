@@ -2362,9 +2362,24 @@ btnRom.addEventListener('click', () => romFile.click());
 const btnSpectrum = document.getElementById('btnSpectrum');
 console.log('[spectrum] button mounted:', !!btnSpectrum);
 
+function xhrArrayBuffer(url){
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('GET', url, true);
+    xhr.responseType = 'arraybuffer';
+    xhr.onload = () => {
+      if (xhr.status === 200 && xhr.response){ resolve(xhr.response); }
+      else { reject(new Error('xhr status ' + xhr.status + ' ' + xhr.statusText)); }
+    };
+    xhr.onerror = () => reject(new Error('xhr network error'));
+    xhr.ontimeout = () => reject(new Error('xhr timeout'));
+    xhr.timeout = 15000;
+    xhr.send();
+  });
+}
+
 async function loadSpectrumRom(){
   console.log('[spectrum] click');
-  // Flash the button so the user has unmistakable feedback.
   if (btnSpectrum){
     btnSpectrum.style.background = '#ff7adb';
     btnSpectrum.style.color = '#001609';
@@ -2374,35 +2389,33 @@ async function loadSpectrumRom(){
   setStatus('loading');
   footSys.textContent = 'fetching ' + url + ' …';
 
-  // Abort if the fetch doesn't come back in 15 s (iframes under some
-  // corporate proxies silently hang instead of erroring).
-  const ctl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
-  const timer = ctl ? setTimeout(() => ctl.abort(), 15000) : null;
+  // Try fetch first; fall back to XHR on anything suspicious. Some
+  // browser extensions monkey-patch window.fetch to return non-Response
+  // stubs — XHR is much harder to tamper with.
+  let buf = null;
+  try {
+    const r = await fetch(url, { cache: 'no-cache' });
+    if (r && r instanceof Response && r.ok){
+      buf = await r.arrayBuffer();
+    } else {
+      console.warn('[spectrum] fetch returned non-Response or !ok, falling back to XHR', r);
+    }
+  } catch (e){
+    console.warn('[spectrum] fetch threw, falling back to XHR:', e);
+  }
 
-  let r;
-  try { r = await fetch(url, { cache: 'no-cache', signal: ctl && ctl.signal }); }
-  catch (e){
-    if (timer) clearTimeout(timer);
-    footSys.textContent = 'fetch failed: ' + (e && e.message ? e.message : String(e));
-    console.error('[spectrum] fetch error', e);
-    setStatus('idle');
-    return;
+  if (!buf || !(buf instanceof ArrayBuffer)){
+    try { buf = await xhrArrayBuffer(url); }
+    catch (e){
+      footSys.textContent = 'rom unavailable: ' + (e.message || e);
+      console.error('[spectrum] xhr fallback failed', e);
+      setStatus('idle');
+      return;
+    }
   }
-  if (timer) clearTimeout(timer);
-  if (!r || !r.ok){
-    footSys.textContent = 'fetch returned ' + (r ? r.status + ' ' + r.statusText : '(no response)');
-    setStatus('idle');
-    return;
-  }
-  let buf;
-  try { buf = await r.arrayBuffer(); }
-  catch (e){
-    footSys.textContent = 'arrayBuffer failed: ' + (e && e.message ? e.message : String(e));
-    setStatus('idle');
-    return;
-  }
-  if (buf.byteLength !== 16384){
-    footSys.textContent = 'bad 48.rom size: ' + buf.byteLength + ' B';
+
+  if (!buf || buf.byteLength !== 16384){
+    footSys.textContent = 'bad 48.rom size: ' + (buf ? buf.byteLength : 'null');
     setStatus('idle');
     return;
   }
