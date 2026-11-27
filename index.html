@@ -1548,6 +1548,30 @@ function step(){
   if(op===0x3A){ const nn = fetch16(); CPU.A = CPU.mem[nn]; mark('AF'); CPU.tStates+=13; CPU.cycles++; return trace; }
   if(op===0x32){ const nn = fetch16(); CPU.mem[nn] = CPU.A; trace.writes.push(nn); CPU.tStates+=13; CPU.cycles++; return trace; }
   if(op===0x36){ const n = fetch(); CPU.mem[(CPU.H<<8)|CPU.L] = n; trace.writes.push((CPU.H<<8)|CPU.L); CPU.tStates+=10; CPU.cycles++; return trace; }
+  // LD (nn), HL   /   LD HL, (nn)
+  if(op===0x22){ const nn = fetch16();
+    memW(nn, CPU.L); memW((nn+1)&0xFFFF, CPU.H);
+    CPU.tStates+=16; CPU.cycles++; return trace; }
+  if(op===0x2A){ const nn = fetch16();
+    CPU.L = CPU.mem[nn]; CPU.H = CPU.mem[(nn+1)&0xFFFF];
+    mark('HL'); CPU.tStates+=16; CPU.cycles++; return trace; }
+  // JP (HL)
+  if(op===0xE9){ CPU.PC = (CPU.H<<8) | CPU.L; CPU.tStates+=4; CPU.cycles++; return trace; }
+  // LD SP, HL
+  if(op===0xF9){ CPU.SP = (CPU.H<<8) | CPU.L; mark('SP'); CPU.tStates+=6; CPU.cycles++; return trace; }
+  // EX (SP), HL
+  if(op===0xE3){
+    const lo = CPU.mem[CPU.SP], hi = CPU.mem[(CPU.SP+1)&0xFFFF];
+    memW(CPU.SP, CPU.L); memW((CPU.SP+1)&0xFFFF, CPU.H);
+    CPU.L = lo; CPU.H = hi;
+    mark('HL'); CPU.tStates+=19; CPU.cycles++; return trace;
+  }
+  // RST n (0xC7, 0xCF, 0xD7, 0xDF, 0xE7, 0xEF, 0xF7, 0xFF) — single-byte call
+  if((op & 0xC7) === 0xC7){
+    push16(CPU.PC);
+    CPU.PC = op & 0x38;
+    CPU.tStates+=11; CPU.cycles++; return trace;
+  }
 
   // ADD HL,rr
   if((op & 0xCF) === 0x09){
