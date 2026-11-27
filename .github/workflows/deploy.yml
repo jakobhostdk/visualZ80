@@ -18,6 +18,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Assemble Spectrum 48K ROM
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pasmo
+          pasmo spectrum48.asm 48.rom
+          size=$(stat -c%s 48.rom)
+          echo "48.rom size = ${size} bytes"
+          test "${size}" = "16384"
+          md5sum 48.rom
+
       - name: Resolve image ref
         id: image
         run: |
