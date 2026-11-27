@@ -2389,8 +2389,12 @@ window.addEventListener('drop', async e => {
 
 /* ─── 50 Hz /INT driver — only active while a ROM is running ─── */
 setInterval(() => {
-  if (!loadedRom || !running || CPU.halted) return;
+  if (!loadedRom || !running) return;
   if (!CPU.IFF1) return;
+  // Don't resume a true fault (unknown opcode left CPU.faultMsg set).
+  if (CPU.halted && CPU.faultMsg) return;
+  // HALT + IFF1 is the standard "wait for vblank" idiom — wake the CPU.
+  if (CPU.halted) CPU.halted = false;
   // Real-hardware IM 1 behaviour: disable interrupts, push PC, jump to $0038
   CPU.IFF1 = CPU.IFF2 = 0;
   push16(CPU.PC);
@@ -2481,6 +2485,19 @@ function startRun(){
   const hz = speedHzFromSlider();
   const interval = Math.max(5, Math.floor(1000 / hz));
   runTimer = setInterval(() => {
+    // If we're halted and waiting for a ROM interrupt, just idle this tick.
+    if (CPU.halted){
+      if (loadedRom && !CPU.faultMsg){
+        footSys.textContent = 'waiting for /INT …';
+        return;
+      }
+      stopRun(); setStatus('halted');
+      footSys.textContent = CPU.faultMsg
+        ? 'FAULT · ' + CPU.faultMsg
+        : 'HALT at $' + ((CPU.PC-1)&0xffff).toString(16).toUpperCase().padStart(4,'0');
+      footOut.textContent = `A=$${CPU.A.toString(16).toUpperCase().padStart(2,'0')} (${CPU.A})`;
+      return;
+    }
     // execute multiple steps per tick — unbounded so high-speed modes
     // (e.g. ROM boot) actually run thousands of instructions per frame
     let n = Math.max(1, Math.floor(hz / 60));
@@ -2493,7 +2510,6 @@ function startRun(){
     // broadcast one cpu.step per tick (not per instruction) to keep bus noise sane;
     // writes are coalesced too.
     BUS.send('cpu.step', { pc: CPU.PC, cycles: CPU.cycles });
-    // de-dup + emit the most recent byte for each touched address
     const seen = new Set();
     for (let i = batchWrites.length - 1; i >= 0; i--){
       const a = batchWrites[i] & 0xFFFF;
@@ -2502,12 +2518,6 @@ function startRun(){
     }
     updateAll(null);
     highlightActiveLine();
-    if(CPU.halted){ stopRun(); setStatus('halted');
-      footSys.textContent = CPU.faultMsg
-        ? 'FAULT · ' + CPU.faultMsg
-        : 'HALT at $' + ((CPU.PC-1)&0xffff).toString(16).toUpperCase().padStart(4,'0');
-      footOut.textContent = `A=$${CPU.A.toString(16).toUpperCase().padStart(2,'0')} (${CPU.A})`;
-    }
   }, interval);
 }
 function stopRun(){
