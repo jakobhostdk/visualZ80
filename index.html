@@ -2357,18 +2357,30 @@ btnRom.addEventListener('click', () => romFile.click());
    from spectrum48.asm by the Assemble Spectrum ROM step in CI. */
 const btnSpectrum = document.getElementById('btnSpectrum');
 async function loadSpectrumRom(){
-  try {
-    const r = await fetch('48.rom', { cache: 'no-cache' });
-    if (!r.ok) throw new Error('HTTP ' + r.status);
-    const buf = await r.arrayBuffer();
-    if (buf.byteLength !== 16384){
-      footSys.textContent = 'bad 48.rom size: ' + buf.byteLength + ' B';
-      return;
-    }
-    loadRomBytes(new Uint8Array(buf), 'spectrum48.rom');
-  } catch (e){
-    footSys.textContent = 'spectrum ROM unavailable: ' + (e.message || e);
+  const url = new URL('48.rom', location.href).href;
+  footSys.textContent = 'fetching ' + url + ' …';
+  let r;
+  try { r = await fetch(url, { cache: 'no-cache' }); }
+  catch (e){
+    footSys.textContent = 'fetch failed: ' + (e && e.message ? e.message : String(e));
+    console.error('spectrum rom fetch error', e);
+    return;
   }
+  if (!r || !r.ok){
+    footSys.textContent = 'fetch returned ' + (r ? r.status + ' ' + r.statusText : '(no response)');
+    return;
+  }
+  let buf;
+  try { buf = await r.arrayBuffer(); }
+  catch (e){
+    footSys.textContent = 'arrayBuffer failed: ' + (e && e.message ? e.message : String(e));
+    return;
+  }
+  if (buf.byteLength !== 16384){
+    footSys.textContent = 'bad 48.rom size: ' + buf.byteLength + ' B';
+    return;
+  }
+  loadRomBytes(new Uint8Array(buf), 'spectrum48.rom');
 }
 btnSpectrum.addEventListener('click', loadSpectrumRom);
 romFile.addEventListener('change', async e => {
