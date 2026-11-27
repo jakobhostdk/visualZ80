@@ -2308,6 +2308,10 @@ function loadRomBytes(bytes, name){
   assembled = { mem, origin: 0, srcMap: {}, symbols: {} };
   romLbl.textContent = name + ' · ' + (bytes.length>>10) + ' KB';
   footSys.textContent = 'ROM loaded: ' + name + ' (' + bytes.length + ' B) · PC=$0000';
+  // Boot a ROM at near-max clock so it has a chance to initialise before
+  // the user loses patience. Still user-adjustable via the slider.
+  speed.value = 100;
+  updateSpeedLabel();
   setStatus('idle');
   updateAll(null);
   BUS.send('cpu.rom', { name, length: bytes.length });
@@ -2340,7 +2344,7 @@ setInterval(() => {
 
 function speedHzFromSlider(){
   const v = +speed.value / 100;              // 0..1
-  const hz = Math.round(Math.pow(10, 0.5 + 2.5*v)); // ~3 .. 1000 Hz
+  const hz = Math.round(Math.pow(10, 0.5 + 4.5*v)); // ~3 Hz .. ~100 kHz
   return hz;
 }
 function updateSpeedLabel(){
@@ -2415,9 +2419,9 @@ function startRun(){
   const hz = speedHzFromSlider();
   const interval = Math.max(5, Math.floor(1000 / hz));
   runTimer = setInterval(() => {
-    // execute multiple steps per tick when very fast
+    // execute multiple steps per tick — unbounded so high-speed modes
+    // (e.g. ROM boot) actually run thousands of instructions per frame
     let n = Math.max(1, Math.floor(hz / 60));
-    if(hz > 60) n = Math.min(60, n);
     const batchWrites = [];
     for(let i=0;i<n && !CPU.halted;i++){
       const t = step();
