@@ -710,9 +710,15 @@ const KBD_ROWS = [
   ['SPC','SYM','M','N','B'],
 ];
 let externalPressed = new Set();
-BUS.on('kbd.state', d => { externalPressed = new Set(d.pressed || []); });
-BUS.on('kbd.press',  d => { if (d && d.key) externalPressed.add(d.key); });
-BUS.on('kbd.release',d => { if (d && d.key) externalPressed.delete(d.key); });
+let _kbdEvtCount = 0;
+function _kbdDebug(ev){
+  _kbdEvtCount++;
+  // Make the current kbd state visible in DevTools via window.__kbd
+  window.__kbd = { pressed: [...externalPressed], events: _kbdEvtCount, last: ev };
+}
+BUS.on('kbd.state', d => { externalPressed = new Set(d.pressed || []); _kbdDebug('state:' + (d.pressed||[]).join(',')); });
+BUS.on('kbd.press',  d => { if (d && d.key) externalPressed.add(d.key); _kbdDebug('press:' + (d&&d.key)); });
+BUS.on('kbd.release',d => { if (d && d.key) externalPressed.delete(d.key); _kbdDebug('release:' + (d&&d.key)); });
 /* Latest EAR level from the cassette iframe (0 or 1). Used as bit 6 of
    the port $FE return byte — a real Z80 loader program reading this
    port over time can decode the tape signal. */
@@ -720,6 +726,7 @@ let externalEar = 1;
 BUS.on('tape.ear', d => { externalEar = d && d.level ? 1 : 0; });
 /* Compute the IN $FE return byte given the address-high selector A8..A15.
    Any row whose matching address-line is LOW is scanned. */
+let _lastFeRead = { addrHigh: 0, byte: 0xBF, scans: 0 };
 function readPortFE(addrHigh){
   let byte = 0x1F;
   for (let r=0; r<8; r++){
@@ -730,7 +737,10 @@ function readPortFE(addrHigh){
     }
   }
   // bits 5=1, 6=EAR, 7=1. EAR comes from the sibling tape iframe.
-  return (byte & 0x1F) | 0xA0 | ((externalEar & 1) << 6);
+  const out = (byte & 0x1F) | 0xA0 | ((externalEar & 1) << 6);
+  _lastFeRead.addrHigh = addrHigh; _lastFeRead.byte = out; _lastFeRead.scans++;
+  window.__feRead = _lastFeRead;
+  return out;
 }
 
 /* ───────── sample programs ───────── */
