@@ -709,16 +709,45 @@ const KBD_ROWS = [
   ['ENT','L','K','J','H'],
   ['SPC','SYM','M','N','B'],
 ];
-let externalPressed = new Set();
+// Each key has a wall-clock TTL. A press refreshes the TTL; a release
+// lets it expire naturally — so a real-world tap (~60 ms) stays "down"
+// long enough for the ROM to see it across at least a couple of 50 Hz
+// kbd scans. Without this, releases arrive before a single /INT fires
+// and the key is never observed by the ROM.
+const MIN_HOLD_MS = 80;
+const _keyHold = new Map();      // key → wall-clock ms at which it releases
 let _kbdEvtCount = 0;
 function _kbdDebug(ev){
   _kbdEvtCount++;
-  // Make the current kbd state visible in DevTools via window.__kbd
-  window.__kbd = { pressed: [...externalPressed], events: _kbdEvtCount, last: ev };
+  window.__kbd = {
+    pressed: [..._keyHold.keys()].filter(k => _keyHold.get(k) > performance.now()),
+    events: _kbdEvtCount,
+    last: ev,
+  };
 }
-BUS.on('kbd.state', d => { externalPressed = new Set(d.pressed || []); _kbdDebug('state:' + (d.pressed||[]).join(',')); });
-BUS.on('kbd.press',  d => { if (d && d.key) externalPressed.add(d.key); _kbdDebug('press:' + (d&&d.key)); });
-BUS.on('kbd.release',d => { if (d && d.key) externalPressed.delete(d.key); _kbdDebug('release:' + (d&&d.key)); });
+function _holdKey(k){
+  if (!k) return;
+  const until = performance.now() + MIN_HOLD_MS;
+  const existing = _keyHold.get(k) || 0;
+  _keyHold.set(k, Math.max(existing, until));
+}
+BUS.on('kbd.press',   d => { _holdKey(d && d.key); _kbdDebug('press:' + (d&&d.key)); });
+BUS.on('kbd.release', d => { /* let TTL expire naturally */ _kbdDebug('release:' + (d&&d.key)); });
+BUS.on('kbd.state',   d => {
+  const now = performance.now();
+  const incoming = new Set(d && d.pressed || []);
+  for (const k of incoming) _holdKey(k);
+  // Keys not in the incoming state: let their existing TTL expire.
+  // (The kbd iframe sends empty state immediately on release — if we
+  //  honoured that literally, a 10 ms tap would never register.)
+  _kbdDebug('state:' + [...incoming].join(','));
+});
+function isKeyPressed(k){
+  const until = _keyHold.get(k);
+  if (until == null) return false;
+  if (performance.now() >= until){ _keyHold.delete(k); return false; }
+  return true;
+}
 /* Latest EAR level from the cassette iframe (0 or 1). Used as bit 6 of
    the port $FE return byte — a real Z80 loader program reading this
    port over time can decode the tape signal. */
@@ -732,7 +761,7 @@ function readPortFE(addrHigh){
   for (let r=0; r<8; r++){
     if (((addrHigh >> r) & 1) === 0){
       for (let c=0; c<5; c++){
-        if (externalPressed.has(KBD_ROWS[r][c])) byte &= ~(1 << c);
+        if (isKeyPressed(KBD_ROWS[r][c])) byte &= ~(1 << c);
       }
     }
   }
